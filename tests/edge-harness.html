@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bing Rewards userscript · Edge 本地测试</title>
+    <style>
+        body { font: 15px/1.5 "Microsoft YaHei", sans-serif; margin: 24px; color: #202124; }
+        nav { display: flex; gap: 16px; margin: 12px 0; }
+        #test-results { padding-left: 20px; }
+        .pass { color: #137333; }
+        .fail { color: #b3261e; }
+        .points-container { display: inline-block; padding: 6px 10px; background: #eef3f8; }
+        .note { color: #5f6368; }
+    </style>
+</head>
+<body>
+    <h1>Userscript Edge 本地冒烟测试</h1>
+    <p class="note">只使用本地 DOM 和模拟的 GM_* 接口；不会访问 Bing、Rewards 或新闻 API。</p>
+    <nav>
+        <a href="?mode=cancel">停止与错误提示测试</a>
+        <a href="?mode=timeout&amp;bili_search=1&amp;q=mock">结果等待超时测试</a>
+    </nav>
+    <div class="points-container">1,234 points</div>
+    <p id="test-state">正在初始化测试……</p>
+    <ol id="test-results"></ol>
+
+    <script>
+        (() => {
+            const params = new URLSearchParams(window.location.search);
+            const mode = params.get('mode') || 'cancel';
+            const realSetTimeout = window.setTimeout.bind(window);
+            const realDateNow = Date.now.bind(Date);
+            const now = new Date();
+            const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+            const state = new Map([
+                ['status', mode === 'timeout' ? 'searching' : 'idle'],
+                ['runId', mode === 'timeout' ? 41 : 0],
+                ['startPoints', 1234],
+                ['points', 1234],
+                ['currentIndex', 0],
+                ['videoQueue', mode === 'timeout' ? ['mock headline'] : []],
+                ['autoStartTriggeredDate', today],
+                ['dailysetActive', false],
+                ['dailysetPending', false],
+            ]);
+
+            window.__edgeMock = {
+                mode,
+                state,
+                requests: [],
+                requestMode: 'pending',
+                realSetTimeout,
+                realDateNow,
+            };
+            window.GM_getValue = (key, fallback) => state.has(key) ? state.get(key) : fallback;
+            window.GM_setValue = (key, value) => state.set(key, value);
+            window.GM_addStyle = css => {
+                const style = document.createElement('style');
+                style.textContent = css;
+                document.head.appendChild(style);
+            };
+            window.GM_xmlhttpRequest = options => {
+                const request = {
+                    aborted: false,
+                    abort() {
+                        if (this.aborted) return;
+                        this.aborted = true;
+                        if (options.onabort) options.onabort({});
+                    },
+                };
+                window.__edgeMock.requests.push({ options, request });
+                if (window.__edgeMock.requestMode === 'error') {
+                    realSetTimeout(() => {
+                        if (!request.aborted && options.onerror) options.onerror({});
+                    }, 0);
+                }
+                return request;
+            };
+
+            if (mode === 'timeout') {
+                let fakeNow = realDateNow();
+                Date.now = () => (fakeNow += 1000);
+                window.setTimeout = (callback, delay = 0, ...args) =>
+                    realSetTimeout(callback, Math.min(Number(delay) || 0, 10), ...args);
+            }
+        })();
+    </script>
+    <script src="../bing-tech-news-search.user.js"></script>
+    <script>
+        (() => {
+            const { mode, state, requests, realSetTimeout, realDateNow } = window.__edgeMock;
+            const output = document.querySelector('#test-results');
+            const stateDisplay = document.querySelector('#test-state');
+
+            function record(name, passed, detail = '') {
+                const item = document.createElement('li');
+                item.className = passed ? 'pass' : 'fail';
+                item.textContent = `${passed ? 'PASS' : 'FAIL'} — ${name}${detail ? ` (${detail})` : ''}`;
+                output.appendChild(item);
+            }
+
+            async function waitFor(predicate, timeoutMs = 2000) {
+                const started = realDateNow();
+                while (realDateNow() - started < timeoutMs) {
+                    if (predicate()) return true;
+                    await new Promise(resolve => realSetTimeout(resolve, 10));
+                }
+                return predicate();
+            }
+
+            async function runCancelAndErrorTests() {
+                const startButton = document.querySelector('#bili-btn-start');
+                const stopButton = document.querySelector('#bili-btn-stop');
+                const initialUrl = window.location.href;
+                startButton.click();
+
+                const requestStarted = await waitFor(() => requests.length === 1);
+                record('开始后只创建模拟请求', requestStarted);
+                if (!requestStarted) return;
+
+                const pendingRequest = requests[0].request;
+                window.GM_setValue('pendingSearch', true);
+                sessionStorage.setItem('bili_pending', '1');
+                stopButton.click();
+                const stopped = await waitFor(() => state.get('status') === 'stopped');
+                record('停止后旧流程进入 stopped 状态', stopped);
+                record('停止后中止待处理请求', pendingRequest.aborted);
+                record('停止后清除待提交搜索标记', state.get('pendingSearch') === false);
+                record('停止期间没有发生页面跳转', window.location.href === initialUrl);
+                record('停止提示仍显示在面板中', document.querySelector('#bili-status-text').textContent.includes('已停止'));
+
+                window.__edgeMock.requestMode = 'error';
+                startButton.click();
+                const errorShown = await waitFor(() =>
+                    state.get('status') === 'idle'
+                    && document.querySelector('#bili-status-text').textContent.includes('请求失败')
+                );
+                record('请求错误提示不会被 idle 状态覆盖', errorShown);
+            }
+
+            async function runTimeoutTest() {
+                const completed = await waitFor(() => state.get('status') === 'stopped');
+                record('等待超时后安全停止', completed);
+                record('超时没有递增搜索队列', state.get('currentIndex') === 0);
+                record('超时没有发起新闻网络请求', requests.length === 0);
+                record('超时没有跳离本地测试页', window.location.hostname === '127.0.0.1');
+                record('超时原因显示在面板中', document.querySelector('#bili-status-text').textContent.includes('超时'));
+            }
+
+            function run() {
+                const dailySetButton = document.querySelector('#bili-btn-dailyset');
+                if (dailySetButton) dailySetButton.remove();
+                record('测试页不暴露真实 Rewards 导航按钮', !document.querySelector('#bili-btn-dailyset'));
+                stateDisplay.textContent = `测试模式：${mode}；所有外部接口均已模拟。`;
+                if (mode === 'timeout') {
+                    runTimeoutTest();
+                } else {
+                    runCancelAndErrorTests();
+                }
+            }
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', run, { once: true });
+            } else {
+                run();
+            }
+        })();
+    </script>
+</body>
+</html>

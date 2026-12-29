@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bing Rewards Search
 // @namespace    http://tampermonkey.net/
-// @version      1.8
+// @version      1.9
 // @description  在 Bing 上自动搜索 Hacker News 科技标题 + Rewards 每日签到与每日活动（3 个搜索），积累 Microsoft Rewards 积分
 // @connect      hn.algolia.com
 // @author       You
@@ -99,7 +99,9 @@
         dailysetQueue: 'dailysetQueue',          // 待完成的活动链接队列
         dailysetIndex: 'dailysetIndex',          // 当前进行到第几个
         dailysetActive: 'dailysetActive',        // 每日活动流程是否进行中
+        dailysetPending: 'dailysetPending',      // 正在跳转到 dashboard 以启动每日活动
         dailysetStartPoints: 'dailysetStartPoints',  // 开始时的积分，用于计算本次获得
+        runId: 'runId',                          // 用于使旧的异步回调失效
         streakDays: 'streakDays',                // 每日连续打卡天数（缓存显示用）
     };
 
@@ -120,6 +122,10 @@
         setState(STATE_KEYS.noGrowthCount, 0);
         setState(STATE_KEYS.pendingSearch, false);
         setState(STATE_KEYS.currentSearchTerm, '');
+        setState(STATE_KEYS.dailysetQueue, []);
+        setState(STATE_KEYS.dailysetIndex, 0);
+        setState(STATE_KEYS.dailysetActive, false);
+        setState(STATE_KEYS.dailysetPending, false);
         sessionStorage.removeItem('bili_pending');
     }
 
@@ -132,6 +138,7 @@
     let currentPointsDisplay = null;
     let deltaDisplay = null;
     let statusDisplay = null;
+    let statusMessage = '';
     let btnStart = null;
     let btnStop = null;
     let streakDisplay = null;
@@ -440,15 +447,21 @@
                 'fetching': '📥 获取新闻列表...',
                 'searching': '🔍 搜索中...',
                 'waiting': '⏳ 等待间隔...',
+                'dailyset': '🎯 每日活动进行中...',
                 'done': '✅ 全部完成！',
                 'stopped': '🛑 已停止',
                 'noGrowth': '⚠️ 已停止：积分未增长',
             };
-            statusDisplay.textContent = statusMap[status] || status;
+            statusDisplay.textContent = statusMessage || statusMap[status] || status;
         }
 
-        if (btnStart) btnStart.disabled = (status === 'fetching' || status === 'searching' || status === 'waiting');
-        if (btnStop) btnStop.disabled = (status === 'idle' || status === 'done' || status === 'stopped' || status === 'noGrowth');
+        const searchBusy = ['fetching', 'searching', 'waiting'].includes(status);
+        const dailysetBusy = getState(STATE_KEYS.dailysetActive, false)
+                          || getState(STATE_KEYS.dailysetPending, false);
+        const taskBusy = searchBusy || dailysetBusy;
+        if (btnStart) btnStart.disabled = taskBusy;
+        if (btnStop) btnStop.disabled = !taskBusy;
+        if (btnDailySet) btnDailySet.disabled = taskBusy;
     }
 
     // 尝试读取并显示当前 Bing 积分
@@ -474,8 +487,14 @@
         }
     }
 
-    function setStatus(statusText) {
+    function setStatus(statusText, message) {
         setState(STATE_KEYS.status, statusText);
+        statusMessage = message || '';
+        updateUI();
+    }
+
+    function setStatusMessage(message) {
+        statusMessage = message || '';
         updateUI();
     }
 
@@ -483,15 +502,14 @@
     function onManualPoints() {
         const val = parseInt(manualInput.value, 10);
         if (isNaN(val) || val <= 0) {
-            statusDisplay.textContent = '⚠️ 请输入有效数字';
+            setStatusMessage('⚠️ 请输入有效数字');
             return;
         }
         setState(STATE_KEYS.startPoints, val);
         setState(STATE_KEYS.points, val);
         livePointsDisplay.textContent = val;
         manualInputRow.style.display = 'none';
-        statusDisplay.textContent = `✅ 起始积分已设为 ${val}`;
-        updateUI();
+        setStatusMessage(`✅ 起始积分已设为 ${val}`);
     }
 
     // ============================================================
@@ -515,19 +533,19 @@
 
     function onSaveTime() {
         if (!timeInput || !timeInput.value) {
-            statusDisplay.textContent = '⚠️ 请选择时间';
+            setStatusMessage('⚠️ 请选择时间');
             return;
         }
         const parts = timeInput.value.split(':');
         const h = parseInt(parts[0], 10);
         const m = parseInt(parts[1], 10);
         if (isNaN(h) || isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) {
-            statusDisplay.textContent = '⚠️ 时间格式错误';
+            setStatusMessage('⚠️ 时间格式错误');
             return;
         }
         setState(STATE_KEYS.autoStartHour, h);
         setState(STATE_KEYS.autoStartMinute, m);
-        statusDisplay.textContent = `✅ 定时启动已设为 ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        setStatusMessage(`✅ 定时启动已设为 ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
         // 重置今天的触发标记，允许今天再次触发
         setState(STATE_KEYS.autoStartTriggeredDate, '');
         // 重启定时器
@@ -568,14 +586,32 @@
     }
 
     // ============================================================
-    //  获取 Bilibili 热门视频
+    //  获取 Hacker News 热门标题
     // ============================================================
-    function fetchNewsHeadlines() {
+    function fetchNewsHeadlines(runId) {
         return new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
+            let request = null;
+            let settled = false;
+            const finish = callback => value => {
+                if (settled) return;
+                settled = true;
+                if (newsRequest === request) newsRequest = null;
+                callback(value);
+            };
+
+            request = GM_xmlhttpRequest({
                 method: 'GET',
                 url: CONFIG.newsApi,
-                onload: function(res) {
+                timeout: 15000,
+                onload: finish(function(res) {
+                    if (!isSearchRunCurrent(runId)) {
+                        resolve([]);
+                        return;
+                    }
+                    if (res.status < 200 || res.status >= 300) {
+                        reject(new Error(`Hacker News API 返回 HTTP ${res.status}`));
+                        return;
+                    }
                     try {
                         const data = JSON.parse(res.responseText);
                         if (data.hits && Array.isArray(data.hits)) {
@@ -590,14 +626,18 @@
                     } catch (e) {
                         reject(new Error('解析 Hacker News 数据失败: ' + e.message));
                     }
-                },
-                onerror: function() {
+                }),
+                onerror: finish(function() {
                     reject(new Error('Hacker News API 请求失败'));
-                },
-                ontimeout: function() {
+                }),
+                ontimeout: finish(function() {
                     reject(new Error('Hacker News API 请求超时'));
-                },
+                }),
+                onabort: finish(function() {
+                    reject(new Error('Hacker News API 请求已取消'));
+                }),
             });
+            if (!settled) newsRequest = request;
         });
     }
 
@@ -609,6 +649,70 @@
     let pointsTimer = null;
     let autoStartTimer = null;
     let autoStartTriggered = false;
+    let taskTimers = new Set();
+    let startPointsRetryTimer = null;
+    let autoStartStartTimer = null;
+    let dailysetStartTimer = null;
+    let dailysetTimer = null;
+    let searchWaitTimer = null;
+    let activeSearchWaitCancel = null;
+    let newsRequest = null;
+
+    function getRunId() {
+        return getState(STATE_KEYS.runId, 0);
+    }
+
+    function nextRunId() {
+        const runId = getRunId() + 1;
+        setState(STATE_KEYS.runId, runId);
+        return runId;
+    }
+
+    function isSearchRunCurrent(runId) {
+        return runId === getRunId()
+            && ['fetching', 'searching', 'waiting'].includes(getState(STATE_KEYS.status, 'idle'));
+    }
+
+    function isDailyRunCurrent(runId) {
+        return runId === getRunId() && getState(STATE_KEYS.dailysetActive, false);
+    }
+
+    function isDailyStartCurrent(runId) {
+        return runId === getRunId() && getState(STATE_KEYS.dailysetPending, false);
+    }
+
+    function isTaskBusy() {
+        const status = getState(STATE_KEYS.status, 'idle');
+        return ['fetching', 'searching', 'waiting'].includes(status)
+            || getState(STATE_KEYS.dailysetActive, false)
+            || getState(STATE_KEYS.dailysetPending, false);
+    }
+
+    function scheduleTaskTimeout(callback, delay) {
+        const timer = setTimeout(() => {
+            taskTimers.delete(timer);
+            callback();
+        }, delay);
+        taskTimers.add(timer);
+        return timer;
+    }
+
+    function clearTaskTimeout(timer) {
+        if (timer === null) return;
+        clearTimeout(timer);
+        taskTimers.delete(timer);
+    }
+
+    function clearTaskTimeouts() {
+        if (activeSearchWaitCancel) activeSearchWaitCancel();
+        for (const timer of taskTimers) clearTimeout(timer);
+        taskTimers.clear();
+        startPointsRetryTimer = null;
+        autoStartStartTimer = null;
+        dailysetStartTimer = null;
+        dailysetTimer = null;
+        searchWaitTimer = null;
+    }
 
     function startRandomScrolling() {
         stopRandomScrolling();
@@ -677,6 +781,11 @@
     function onStart() {
         const status = getState(STATE_KEYS.status, 'idle');
 
+        if (getState(STATE_KEYS.dailysetActive, false) || getState(STATE_KEYS.dailysetPending, false)) {
+            setStatusMessage('⚠️ 每日活动运行中，请先停止再开始搜索');
+            return;
+        }
+
         // 已停止/已完成状态允许重新开始 → 重置状态
         if (status === 'stopped' || status === 'done' || status === 'noGrowth') {
             resetState();
@@ -687,22 +796,21 @@
         // 隐藏手动输入框
         manualInputRow.style.display = 'none';
 
-        setStatus('fetching');
-        statusDisplay.textContent = '⏳ 正在读取 Bing 积分...';
-        updateUI();
-
-        // 重试读取积分（最多 5 次）
-        tryReadStartPoints(0);
+        const runId = nextRunId();
+        setStatus('fetching', '⏳ 正在读取 Bing 积分...');
+        tryReadStartPoints(0, runId);
     }
 
-    function tryReadStartPoints(retries) {
+    function tryReadStartPoints(retries, runId) {
+        if (!isSearchRunCurrent(runId)) return;
+
         const currentPoints = readBingPoints();
         if (currentPoints !== null) {
             setState(STATE_KEYS.startPoints, currentPoints);
             setState(STATE_KEYS.points, currentPoints);
             livePointsDisplay.textContent = currentPoints;
             livePointsDisplay.style.color = '#81c784';
-            startFetchVideos();
+            startFetchVideos(runId);
             return;
         }
 
@@ -711,60 +819,84 @@
         if (!isNaN(liveVal) && liveVal > 0) {
             setState(STATE_KEYS.startPoints, liveVal);
             setState(STATE_KEYS.points, liveVal);
-            startFetchVideos();
+            startFetchVideos(runId);
             return;
         }
 
         if (retries < 5) {
-            statusDisplay.textContent = `⏳ 读取积分中 (${retries + 1}/5)...`;
-            setTimeout(function() {
-                tryReadStartPoints(retries + 1);
+            setStatusMessage(`⏳ 读取积分中 (${retries + 1}/5)...`);
+            startPointsRetryTimer = scheduleTaskTimeout(function() {
+                startPointsRetryTimer = null;
+                tryReadStartPoints(retries + 1, runId);
             }, 1500);
         } else {
             // 最终失败，显示手动输入
-            statusDisplay.textContent = '⚠️ 未能自动读取积分，请手动输入';
             manualInputRow.style.display = 'flex';
-            setStatus('idle');
-            updateUI();
+            cancelWorkflow('idle', '⚠️ 未能自动读取积分，请手动输入', false);
         }
     }
 
-    function startFetchVideos() {
+    function startFetchVideos(runId) {
+        if (!isSearchRunCurrent(runId)) return;
+
         setState(STATE_KEYS.noGrowthCount, 0);
         setStatus('fetching');
-        updateUI();
 
         // 获取 Hacker News 标题
-        fetchNewsHeadlines()
+        fetchNewsHeadlines(runId)
             .then(headlines => {
+                if (!isSearchRunCurrent(runId)) return;
                 if (headlines.length === 0) {
-                    setStatus('idle');
-                    updateUI();
+                    cancelWorkflow('idle', '⚠️ 没有获取到可用的 Hacker News 标题', false);
                     return;
                 }
                 setState(STATE_KEYS.videoQueue, headlines);
                 setState(STATE_KEYS.currentIndex, 0);
                 setStatus('searching');
-                updateUI();
                 // 立即开始第一个搜索
-                doNextSearch();
+                doNextSearch(runId);
             })
             .catch(err => {
-                statusDisplay.textContent = '❌ ' + err.message;
-                setStatus('idle');
-                updateUI();
+                if (!isSearchRunCurrent(runId)) return;
+                cancelWorkflow('idle', '❌ ' + err.message, false);
             });
     }
 
     function onStop() {
+        cancelWorkflow('stopped', '🛑 已停止');
+    }
+
+    function cancelWorkflow(status, message, stopPolling = true) {
+        nextRunId();
+        clearTaskTimeouts();
+
+        if (newsRequest) {
+            const request = newsRequest;
+            newsRequest = null;
+            if (typeof request.abort === 'function') {
+                try {
+                    request.abort();
+                } catch (err) {
+                    console.warn('[Bing Rewards] 无法中止新闻请求:', err);
+                }
+            }
+        }
+
         stopRandomScrolling();
-        stopPointsPolling();
         if (countdownTimer) {
             clearInterval(countdownTimer);
             countdownTimer = null;
         }
-        setStatus('stopped');
-        updateUI();
+        if (stopPolling) stopPointsPolling();
+
+        setState(STATE_KEYS.pendingSearch, false);
+        setState(STATE_KEYS.currentSearchTerm, '');
+        setState(STATE_KEYS.dailysetActive, false);
+        setState(STATE_KEYS.dailysetPending, false);
+        setState(STATE_KEYS.dailysetQueue, []);
+        setState(STATE_KEYS.dailysetIndex, 0);
+        sessionStorage.removeItem('bili_pending');
+        setStatus(status, message);
     }
 
     // ============================================================
@@ -785,14 +917,14 @@
         return title.substring(0, startPos) + title.substring(startPos + reduceBy);
     }
 
-    function doNextSearch() {
+    function doNextSearch(runId) {
+        if (!isSearchRunCurrent(runId)) return;
+
         const queue = getState(STATE_KEYS.videoQueue, []);
         const index = getState(STATE_KEYS.currentIndex, 0);
 
         if (index >= queue.length) {
-            stopRandomScrolling();
-            setStatus('done');
-            updateUI();
+            cancelWorkflow('done', '✅ 全部完成！');
             return;
         }
 
@@ -821,10 +953,12 @@
     //  在 Bing 主页填入搜索词并提交
     // ============================================================
     function performSearchFromHome() {
+        const runId = getRunId();
+        if (!isSearchRunCurrent(runId)) return;
+
         const searchTerm = getState(STATE_KEYS.currentSearchTerm, '');
         if (!searchTerm) {
-            setStatus('idle');
-            updateUI();
+            cancelWorkflow('stopped', '⚠️ 搜索词丢失，已停止当前流程');
             return;
         }
 
@@ -862,17 +996,16 @@
     //  页面加载后的处理（检查是否是从搜索跳转回来的）
     // ============================================================
     function onPageLoad() {
-        // 每日活动流程优先处理（在 www.bing.com 上等待上报后继续下一个）
+        // 每日活动流程优先处理（在 www.bing.com 上等待上报后继续）
         if (handleDailySetFlow()) return;
 
-        // 检查是否是在搜索结果页（URL 有 q= 参数）
         const url = new URL(window.location.href);
         const hasSearchQuery = url.searchParams.has('q');
         const biliSearchParam = url.searchParams.has('bili_search');
         const pendingFromGM = getState(STATE_KEYS.pendingSearch, false);
         const pendingFromSession = sessionStorage.getItem('bili_pending') === '1';
-        // 如果状态是 searching/waiting 且 URL 有搜索词，极可能是我们的搜索返回
-        const activeStatus = ['searching', 'waiting'].includes(getState(STATE_KEYS.status, ''));
+        const status = getState(STATE_KEYS.status, 'idle');
+        const activeStatus = ['searching', 'waiting'].includes(status);
 
         const isBiliSearch = biliSearchParam
                           || pendingFromGM
@@ -884,28 +1017,26 @@
         if (pendingFromSession) sessionStorage.removeItem('bili_pending');
 
         if (!isBiliSearch) {
-            // 普通页面加载（非搜索页面）
-            const status = getState(STATE_KEYS.status, 'idle');
-            if (status === 'searching' || status === 'waiting' || status === 'fetching') {
-                // 流程中断：在活跃状态下来到了非搜索页面，停止所有计时器
-                stopRandomScrolling();
-                stopPointsPolling();
-                if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-                setStatus('stopped');
+            if (['searching', 'waiting', 'fetching'].includes(status)) {
+                cancelWorkflow('stopped', '⚠️ 搜索流程中断，已停止');
+            } else {
+                updateUI();
             }
-            updateUI();
             return;
         }
 
-        // 来自新闻搜索跳转
-        const status = getState(STATE_KEYS.status, '');
         if (status === 'done' || status === 'stopped' || status === 'noGrowth') {
             updateUI();
             return;
         }
 
+        const runId = getRunId();
+        if (!isSearchRunCurrent(runId)) {
+            updateUI();
+            return;
+        }
+
         if (!hasSearchQuery) {
-            // 在主页上：填入搜索词并提交
             performSearchFromHome();
             return;
         }
@@ -916,72 +1047,59 @@
             return;
         }
 
-        // 等待搜索结果加载完成
-        waitForSearchResults()
-            .then(() => {
-                // 清理等待标记
-                delete document.body.dataset.biliWaitAttempts;
-                // 读取当前 Bing 积分
+        waitForSearchResults(runId)
+            .then(ready => {
+                if (!isSearchRunCurrent(runId)) return;
+                if (!ready) {
+                    cancelWorkflow('stopped', '⚠️ 搜索结果等待超时，已停止，未继续下一项');
+                    return;
+                }
+
                 const currentBingPoints = readBingPoints();
+                if (currentBingPoints === null) {
+                    cancelWorkflow('stopped', '⚠️ 未能读取积分，已停止，未继续下一项');
+                    return;
+                }
+
                 const savedPoints = getState(STATE_KEYS.points, 0);
-                const startPoints = getState(STATE_KEYS.startPoints, 0);
                 const index = getState(STATE_KEYS.currentIndex, 0);
                 const queue = getState(STATE_KEYS.videoQueue, []);
                 let noGrowthCount = getState(STATE_KEYS.noGrowthCount, 0);
 
-                if (currentBingPoints !== null) {
-                    if (currentBingPoints > savedPoints) {
-                        // 积分增长了，重置计数器
-                        noGrowthCount = 0;
-                    } else {
-                        // 积分未增长
-                        noGrowthCount++;
-                    }
-                    setState(STATE_KEYS.points, currentBingPoints);
+                if (currentBingPoints > savedPoints) {
+                    noGrowthCount = 0;
                 } else {
-                    // 无法读取积分，保守处理：不增长计数器
-                    statusDisplay.textContent = '⚠️ 未能读取积分';
+                    noGrowthCount++;
                 }
-
+                setState(STATE_KEYS.points, currentBingPoints);
                 setState(STATE_KEYS.noGrowthCount, noGrowthCount);
                 setState(STATE_KEYS.currentIndex, index + 1);
 
-                // 检查是否达到未增长上限
                 if (noGrowthCount >= CONFIG.noGrowthLimit) {
-                    stopPointsPolling();
-                    stopRandomScrolling();
-                    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-                    setStatus('noGrowth');
-                    updateUI();
-                    statusDisplay.textContent = `⚠️ 已停止：连续 ${noGrowthCount} 次搜索积分未增长`;
+                    cancelWorkflow('noGrowth', `⚠️ 已停止：连续 ${noGrowthCount} 次搜索积分未增长`);
                     return;
                 }
 
-                // 检查是否全部完成
                 if (index + 1 >= queue.length) {
-                    stopPointsPolling();
-                    stopRandomScrolling();
-                    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-                    setStatus('done');
-                    updateUI();
-                    statusDisplay.textContent = '✅ 全部完成！超棒！';
+                    cancelWorkflow('done', '✅ 全部完成！超棒！');
                     return;
                 }
 
-                // 等待随机间隔，然后继续（显示实时倒数）
                 const waitTime = CONFIG.minWait + Math.floor(Math.random() * (CONFIG.maxWait - CONFIG.minWait));
                 setStatus('waiting');
-                updateUI();
 
                 let remaining = Math.round(waitTime / 1000);
                 statusDisplay.textContent = `⏳ 等待 ${remaining} 秒后继续...`;
-
-                // 等待期间随机滚动
                 startRandomScrolling();
 
-                // 每秒更新倒数
                 if (countdownTimer) clearInterval(countdownTimer);
                 countdownTimer = setInterval(() => {
+                    if (!isSearchRunCurrent(runId) || getState(STATE_KEYS.status, '') !== 'waiting') {
+                        clearInterval(countdownTimer);
+                        countdownTimer = null;
+                        stopRandomScrolling();
+                        return;
+                    }
                     remaining--;
                     if (remaining > 0) {
                         statusDisplay.textContent = `⏳ 等待 ${remaining} 秒后继续...`;
@@ -989,44 +1107,67 @@
                         clearInterval(countdownTimer);
                         countdownTimer = null;
                         stopRandomScrolling();
-                        doNextSearch();
+                        doNextSearch(runId);
                     }
                 }, 1000);
             })
             .catch(() => {
-                // 搜索页面加载异常，过一会重试
-                statusDisplay.textContent = '⚠️ 页面加载异常，3秒后重试...';
-                setTimeout(doNextSearch, 3000);
+                if (!isSearchRunCurrent(runId)) return;
+                cancelWorkflow('stopped', '⚠️ 搜索结果处理异常，已停止');
             });
     }
 
-    function waitForSearchResults() {
-        return new Promise((resolve) => {
-            // 等待搜索结果中的关键元素出现
-            const check = function() {
+    function waitForSearchResults(runId) {
+        return new Promise(resolve => {
+            let settled = false;
+            const deadline = Date.now() + 15000;
+
+            const finish = found => {
+                if (settled) return;
+                settled = true;
+                clearTaskTimeout(searchWaitTimer);
+                searchWaitTimer = null;
+                if (activeSearchWaitCancel === cancel) activeSearchWaitCancel = null;
+                resolve(found);
+            };
+            const cancel = () => finish(false);
+            activeSearchWaitCancel = cancel;
+
+            const check = () => {
+                searchWaitTimer = null;
+                if (!isSearchRunCurrent(runId)) {
+                    finish(false);
+                    return;
+                }
+
                 const results = document.querySelector('#b_results') ||
                                document.querySelector('.b_caption') ||
                                document.querySelector('#search_results') ||
                                document.querySelector('[data-async-context*="search"]');
                 if (results) {
-                    resolve();
+                    finish(true);
+                } else if (Date.now() >= deadline) {
+                    finish(false);
                 } else {
-                    // 最多等待 15 秒
-                    const attempts = parseInt(document.body.dataset.biliWaitAttempts || '0');
-                    if (attempts > 30) {
-                        resolve(); // 超时也继续
-                    }
-                    document.body.dataset.biliWaitAttempts = String(attempts + 1);
-                    setTimeout(check, 500);
+                    searchWaitTimer = scheduleTaskTimeout(check, Math.min(500, deadline - Date.now()));
                 }
             };
-            setTimeout(check, 1000);
+
+            searchWaitTimer = scheduleTaskTimeout(check, 1000);
         });
     }
 
     // ============================================================
     //  凌晨 1 点自动启动
     // ============================================================
+    function scheduleAutoStart() {
+        if (autoStartStartTimer !== null) clearTaskTimeout(autoStartStartTimer);
+        autoStartStartTimer = scheduleTaskTimeout(() => {
+            autoStartStartTimer = null;
+            if (!isTaskBusy()) onStart();
+        }, 2000);
+    }
+
     function checkAutoStart() {
         const now = new Date();
         const hour = now.getHours();
@@ -1055,7 +1196,7 @@
                     resetState();
                 }
                 statusDisplay.textContent = `⏰ ${targetTime}，自动启动...`;
-                setTimeout(onStart, 2000);
+                scheduleAutoStart();
             } else {
                 console.log('[AutoStart] ⏳ 时间到但 statusDisplay 未就绪');
             }
@@ -1122,7 +1263,7 @@
                         resetState();
                     }
                     statusDisplay.textContent = `⏰ ${targetTime}，自动启动...`;
-                    setTimeout(onStart, 2000);
+                    scheduleAutoStart();
                 } else {
                     console.log('[AutoStart] ⏳ 时间到但 statusDisplay 未就绪');
                 }
@@ -1214,9 +1355,18 @@
      * 不在 dashboard 时先跳转到 dashboard 并带启动参数
      */
     function onDailySetClick() {
+        if (isTaskBusy()) {
+            setStatusMessage('⚠️ 另一个任务正在运行，请先停止再启动每日活动');
+            return;
+        }
+
         if (!isRewardsDashboard()) {
-            statusDisplay.textContent = '🚀 正在打开 Rewards 仪表盘...';
-            window.location.href = CONFIG.dashboardUrl + '&dailyset_start=1';
+            const runId = nextRunId();
+            setState(STATE_KEYS.dailysetPending, true);
+            setStatus('dailyset', '🚀 正在打开 Rewards 仪表盘...');
+            if (runId === getRunId()) {
+                window.location.href = CONFIG.dashboardUrl + '&dailyset_start=1';
+            }
             return;
         }
         startDailySet();
@@ -1227,17 +1377,25 @@
      * 1. 收集 #dailyset 中未完成的活动链接
      * 2. 依次跳转打开，Bing 搜索页加载后自动上报完成
      */
-    function startDailySet() {
-        // 新闻搜索流程进行中时不允许同时运行
-        const status = getState(STATE_KEYS.status, 'idle');
-        if (status === 'searching' || status === 'waiting' || status === 'fetching') {
-            statusDisplay.textContent = '⚠️ 新闻搜索运行中，请先停止再执行每日活动';
+    function startDailySet(expectedRunId) {
+        const resumedStart = expectedRunId !== undefined;
+        if (resumedStart && !isDailyStartCurrent(expectedRunId)) return;
+        if (!resumedStart && isTaskBusy()) {
+            setStatusMessage('⚠️ 另一个任务正在运行，请先停止再启动每日活动');
             return;
         }
 
+        const status = getState(STATE_KEYS.status, 'idle');
+        if (['searching', 'waiting', 'fetching'].includes(status)
+                || getState(STATE_KEYS.dailysetActive, false)) {
+            setStatusMessage('⚠️ 另一个任务正在运行，请先停止再执行每日活动');
+            return;
+        }
+
+        const runId = resumedStart ? expectedRunId : nextRunId();
         const section = document.querySelector(CONFIG.dailysetSection);
         if (!section) {
-            statusDisplay.textContent = '⚠️ 未找到每日活动区域（#dailyset）';
+            cancelWorkflow('idle', '⚠️ 未找到每日活动区域（#dailyset）', false);
             return;
         }
 
@@ -1247,24 +1405,22 @@
             .map(a => a.href);
 
         if (links.length === 0) {
-            statusDisplay.textContent = '✅ 今日每日活动已全部完成！';
+            cancelWorkflow('done', '✅ 今日每日活动已全部完成！', false);
             updateDashboardInfo();
             return;
         }
 
-        // 记录起始积分
         const pts = readDashboardPoints() || readBingPoints();
         if (pts) setState(STATE_KEYS.dailysetStartPoints, pts);
 
         setState(STATE_KEYS.dailysetQueue, links);
         setState(STATE_KEYS.dailysetIndex, 0);
+        setState(STATE_KEYS.dailysetPending, false);
         setState(STATE_KEYS.dailysetActive, true);
-
-        statusDisplay.textContent = `🎯 每日活动开始，还有 ${links.length} 个未完成`;
-        updateUI();
+        setStatus('dailyset', `🎯 每日活动开始，还有 ${links.length} 个未完成`);
 
         // 跳转到第一个活动链接（Bing 搜索页会自动上报完成）
-        window.location.href = links[0];
+        if (isDailyRunCurrent(runId)) window.location.href = links[0];
     }
 
     /**
@@ -1273,32 +1429,29 @@
      * 返回 true 表示已处理（当前处于每日活动流程中）。
      */
     function handleDailySetFlow() {
-        const active = getState(STATE_KEYS.dailysetActive, false);
-        if (!active) return false;
+        const runId = getRunId();
+        if (!isDailyRunCurrent(runId)) return false;
 
         const queue = getState(STATE_KEYS.dailysetQueue, []);
         const index = getState(STATE_KEYS.dailysetIndex, 0);
-        if (!Array.isArray(queue) || queue.length === 0) {
-            setState(STATE_KEYS.dailysetActive, false);
+        if (!Array.isArray(queue) || queue.length === 0 || index >= queue.length) {
+            cancelWorkflow('stopped', '⚠️ 每日活动状态无效，已停止');
             return false;
         }
 
-        if (statusDisplay) {
-            statusDisplay.textContent = `🎯 每日活动 (${index + 1}/${queue.length}) 上报中，稍后自动继续...`;
-        }
-        // 避免与新闻搜索流程冲突：暂停新闻搜索的积分轮询和滚动
+        setStatusMessage(`🎯 每日活动 (${index + 1}/${queue.length}) 上报中，稍后自动继续...`);
         stopRandomScrolling();
         stopPointsPolling();
         if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
 
-        // 等待 reportActivity 上报完成，然后继续下一个
         const waitMs = CONFIG.dailysetWaitMs || 6000;
-        setTimeout(() => {
+        dailysetTimer = scheduleTaskTimeout(() => {
+            dailysetTimer = null;
+            if (!isDailyRunCurrent(runId)) return;
+
             const next = index + 1;
             if (next >= queue.length) {
-                // 全部完成 → 返回 dashboard 查看结果
-                setState(STATE_KEYS.dailysetActive, false);
-                setState(STATE_KEYS.dailysetQueue, []);
+                cancelWorkflow('done', '✅ 每日活动流程已结束，正在返回仪表盘');
                 window.location.href = CONFIG.dashboardUrl + '&dailyset_done=1';
             } else {
                 setState(STATE_KEYS.dailysetIndex, next);
@@ -1330,7 +1483,15 @@
         if (url.searchParams.has('dailyset_start')) {
             url.searchParams.delete('dailyset_start');
             history.replaceState(null, '', url.toString());
-            setTimeout(startDailySet, 800);
+            const runId = getRunId();
+            if (isDailyStartCurrent(runId)) {
+                dailysetStartTimer = scheduleTaskTimeout(() => {
+                    dailysetStartTimer = null;
+                    if (isDailyStartCurrent(runId)) startDailySet(runId);
+                }, 800);
+            } else {
+                setStatusMessage('⚠️ 每日活动启动请求已取消或过期');
+            }
             return;
         }
 
